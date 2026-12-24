@@ -24,9 +24,10 @@ out/
 known_devices.json
 !known_devices.example.json
 
-# 用户本地设置与窗口尺寸（运行时生成，每台机器不同）
+# 用户本地设置、AI API 配置与窗口尺寸（运行时生成，绝不提交）
 settings.json
 window.json
+ai_config.json
 
 # 编辑器
 .vscode/

@@ -18,9 +18,10 @@ import threading
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
+import ai_transcribe as ait
 import overview as ov
 import settings as st
 import ui_state
@@ -62,6 +63,7 @@ def _app_dir() -> Path:
 OUT_DIR = _app_dir() / "out"
 SETTINGS_FILE = _app_dir() / "settings.json"
 WINDOW_FILE = _app_dir() / "window.json"
+AI_CONFIG_FILE = _app_dir() / "ai_config.json"
 
 
 class App:
@@ -107,6 +109,9 @@ class App:
         self._f048_eq_state: f048rec.F048EqState | None = None
         self._f048_keys_state: dict[int, int] = {}
         self._f048_syncing_ui: bool = False
+        self.ai_config: ait.AiConfig = ait.load_config(AI_CONFIG_FILE)
+        self._ai_busy: bool = False
+        self._ai_audio_paths: list[Path] = []
 
         # 托盘与主线程调度：pystray 在自己的线程跑，所有 Tk 动作都排回主线程
         self._dispatch_q: queue.Queue = queue.Queue()
@@ -721,6 +726,69 @@ class App:
                  fg=theme.color("faint"), font=(theme.FONT_UI, theme.FONT_SIZE_SMALL)).pack(side=tk.LEFT)
         ui.QuietButton(more_row, "恢复出厂设置", self._on_f048_reset).pack(side=tk.RIGHT)
 
+        # ---- Tab 4: AI 转写 & 摘要（Gemini + 多模型） ----
+        tab_ai = tk.Frame(nb, bg=theme.color("card"), padx=8, pady=6)
+        nb.add(tab_ai, text="AI 转写 & 摘要")
+
+        ai_r1 = tk.Frame(tab_ai, bg=theme.color("card"))
+        ai_r1.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(ai_r1, text="录音文件", bg=theme.color("card"), fg=theme.color("muted"),
+                 font=(theme.FONT_UI, theme.FONT_SIZE_SMALL)).pack(side=tk.LEFT, padx=(0, 6))
+        self.ai_file_cmb = ttk.Combobox(ai_r1, state="readonly", width=34,
+                                        font=(theme.FONT_MONO, theme.FONT_SIZE_SMALL))
+        self.ai_file_cmb.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        ui.QuietButton(ai_r1, "刷新", self._ai_refresh_files).pack(side=tk.LEFT, padx=(0, 4))
+        ui.QuietButton(ai_r1, "选文件…", self._ai_browse_file).pack(side=tk.LEFT)
+
+        ai_r2 = tk.Frame(tab_ai, bg=theme.color("card"))
+        ai_r2.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(ai_r2, text="模型引擎", bg=theme.color("card"), fg=theme.color("muted"),
+                 font=(theme.FONT_UI, theme.FONT_SIZE_SMALL)).pack(side=tk.LEFT, padx=(0, 6))
+        self._ai_provider_keys = list(ait.PROVIDER_LABELS.keys())
+        self._ai_provider_names = [ait.PROVIDER_LABELS[k] for k in self._ai_provider_keys]
+        self.ai_provider_cmb = ttk.Combobox(
+            ai_r2, values=self._ai_provider_names, state="readonly", width=26,
+            font=(theme.FONT_UI, theme.FONT_SIZE_SMALL))
+        cur_p_idx = (
+            self._ai_provider_keys.index(self.ai_config.provider)
+            if self.ai_config.provider in self._ai_provider_keys else 0
+        )
+        self.ai_provider_cmb.current(cur_p_idx)
+        self.ai_provider_cmb.pack(side=tk.LEFT, padx=(0, 6))
+        self.ai_provider_cmb.bind("<<ComboboxSelected>>", self._on_ai_provider_changed)
+
+        self.ai_model_var = tk.StringVar(value=self.ai_config.current_model())
+        self.ai_model_cmb = ttk.Combobox(
+            ai_r2, textvariable=self.ai_model_var,
+            values=ait.DEFAULT_MODELS.get(self.ai_config.provider, []),
+            width=22, font=(theme.FONT_MONO, theme.FONT_SIZE_SMALL))
+        self.ai_model_cmb.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        ui.QuietButton(ai_r2, "API 配置…", self._open_ai_config_dialog).pack(side=tk.RIGHT)
+
+        ai_r3 = tk.Frame(tab_ai, bg=theme.color("card"))
+        ai_r3.pack(fill=tk.X, pady=(0, 4))
+        self.ai_run_btn = ui.QuietButton(ai_r3, "开始转写与摘要", self._on_ai_run, primary=True)
+        self.ai_run_btn.pack(side=tk.LEFT, padx=(0, 6))
+        ui.QuietButton(ai_r3, "复制结果", self._on_ai_copy).pack(side=tk.LEFT, padx=(0, 6))
+        ui.QuietButton(ai_r3, "保存 Markdown", self._on_ai_save_md).pack(side=tk.LEFT, padx=(0, 8))
+        self.ai_status_var = tk.StringVar(value="就绪（支持 Gemini 及任意 OpenAI 兼容模型）")
+        tk.Label(ai_r3, textvariable=self.ai_status_var, bg=theme.color("card"),
+                 fg=theme.color("faint"), font=(theme.FONT_UI, theme.FONT_SIZE_SMALL),
+                 anchor=tk.W).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        txt_box = tk.Frame(tab_ai, bg=theme.color("card"))
+        txt_box.pack(fill=tk.BOTH, expand=True)
+        ai_scroll = ttk.Scrollbar(txt_box, orient=tk.VERTICAL)
+        ai_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.ai_result_txt = tk.Text(
+            txt_box, height=7, wrap=tk.WORD, bg=theme.color("surface"), fg=theme.color("text"),
+            relief=tk.FLAT, highlightthickness=1, highlightbackground=theme.color("border"),
+            font=(theme.FONT_UI, theme.FONT_SIZE_SMALL), yscrollcommand=ai_scroll.set,
+        )
+        self.ai_result_txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        ai_scroll.configure(command=self.ai_result_txt.yview)
+        self._ai_refresh_files()
+
     def _on_f048_query_all(self) -> None:
         if not self.connected:
             messagebox.showwarning("未连接", "请先连接耳机。")
@@ -873,6 +941,197 @@ class App:
         if messagebox.askyesno("恢复出厂设置", "确认将耳机恢复出厂设置吗？此操作将重置耳机配对与个性化设置。"):
             self.worker.submit(Command("f048_reset"))
             self.status.set("已发送恢复出厂设置指令")
+
+    # -- AI 转写 & 摘要（Gemini + OpenAI 兼容多模型）--------------------------
+    def _ai_refresh_files(self, select_path: str = "") -> None:
+        rec_dir = _app_dir() / "out" / "recordings"
+        files: list[Path] = []
+        if rec_dir.exists():
+            files = sorted(
+                [p for p in rec_dir.iterdir() if p.is_file() and p.suffix.lower() in (".wav", ".ogg", ".mp3", ".m4a")],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+        if select_path:
+            sp = Path(select_path)
+            if sp.exists() and sp not in files:
+                files.insert(0, sp)
+        self._ai_audio_paths = files
+        names = [f"{p.name}  ({p.stat().st_size / 1024:.1f} KB)" for p in files]
+        self.ai_file_cmb["values"] = names
+        if files:
+            idx = 0
+            if select_path:
+                for i, p in enumerate(files):
+                    if str(p) == select_path:
+                        idx = i
+                        break
+            self.ai_file_cmb.current(idx)
+
+    def _ai_browse_file(self) -> None:
+        path = filedialog.askopenfilename(
+            title="选择录音文件",
+            initialdir=str(_app_dir() / "out" / "recordings"),
+            filetypes=[("音频文件", "*.wav *.ogg *.mp3 *.m4a *.flac"), ("所有文件", "*.*")],
+            parent=self.root,
+        )
+        if path:
+            self._ai_refresh_files(select_path=path)
+
+    def _on_ai_provider_changed(self, _evt: Any = None) -> None:
+        idx = self.ai_provider_cmb.current()
+        if idx < 0 or idx >= len(self._ai_provider_keys):
+            return
+        prov = self._ai_provider_keys[idx]
+        self.ai_config.provider = prov
+        models = ait.DEFAULT_MODELS.get(prov, [])
+        self.ai_model_cmb["values"] = models
+        self.ai_model_var.set(self.ai_config.current_model())
+        ait.save_config(AI_CONFIG_FILE, self.ai_config)
+
+    def _open_ai_config_dialog(self) -> None:
+        win = tk.Toplevel(self.root)
+        win.title("AI 模型与 API 配置")
+        win.configure(bg=theme.color("bg"))
+        win.geometry("560x540")
+        win.transient(self.root)
+        win.grab_set()
+
+        body = tk.Frame(win, bg=theme.color("bg"), padx=14, pady=12)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        cfg = self.ai_config
+        vars_map: dict[str, tk.StringVar] = {}
+
+        def add_row(parent: Any, label: str, key: str, init_val: str, show: str = "") -> None:
+            r = tk.Frame(parent, bg=theme.color("bg"))
+            r.pack(fill=tk.X, pady=2)
+            tk.Label(r, text=label, width=18, anchor=tk.W, bg=theme.color("bg"),
+                     fg=theme.color("text"), font=(theme.FONT_UI, theme.FONT_SIZE_SMALL)).pack(side=tk.LEFT)
+            v = tk.StringVar(value=init_val)
+            vars_map[key] = v
+            ttk.Entry(r, textvariable=v, show=show, font=theme.mono_font(theme.FONT_SIZE_SMALL)).pack(
+                side=tk.LEFT, fill=tk.X, expand=True)
+
+        tk.Label(body, text="1. Google Gemini（原生音频，推荐）", bg=theme.color("bg"),
+                 fg=theme.color("accent"), font=(theme.FONT_UI, theme.FONT_SIZE_BASE, "bold"),
+                 anchor=tk.W).pack(fill=tk.X, pady=(0, 2))
+        add_row(body, "Gemini API Key", "gemini_api_key", cfg.gemini_api_key, show="*")
+        add_row(body, "Gemini Base URL", "gemini_base_url", cfg.gemini_base_url)
+
+        tk.Label(body, text="2. OpenAI 兼容（多模态音频直传 / 中转站）", bg=theme.color("bg"),
+                 fg=theme.color("accent"), font=(theme.FONT_UI, theme.FONT_SIZE_BASE, "bold"),
+                 anchor=tk.W).pack(fill=tk.X, pady=(8, 2))
+        add_row(body, "OpenAI API Key", "openai_api_key", cfg.openai_api_key, show="*")
+        add_row(body, "OpenAI Base URL", "openai_base_url", cfg.openai_base_url)
+
+        tk.Label(body, text="3. OpenAI 兼容（Whisper 转写 + LLM 摘要）", bg=theme.color("bg"),
+                 fg=theme.color("accent"), font=(theme.FONT_UI, theme.FONT_SIZE_BASE, "bold"),
+                 anchor=tk.W).pack(fill=tk.X, pady=(8, 2))
+        add_row(body, "ASR API Key", "whisper_api_key", cfg.whisper_api_key, show="*")
+        add_row(body, "ASR Base URL", "whisper_base_url", cfg.whisper_base_url)
+        add_row(body, "ASR 模型名", "whisper_asr_model", cfg.whisper_asr_model)
+        add_row(body, "摘要独立 Base URL", "whisper_llm_base_url", cfg.whisper_llm_base_url)
+        add_row(body, "摘要独立 API Key", "whisper_llm_api_key", cfg.whisper_llm_api_key, show="*")
+
+        tk.Label(body, text="4. 网络代理与提示词", bg=theme.color("bg"),
+                 fg=theme.color("accent"), font=(theme.FONT_UI, theme.FONT_SIZE_BASE, "bold"),
+                 anchor=tk.W).pack(fill=tk.X, pady=(8, 2))
+        add_row(body, "HTTP 代理 (可选)", "proxy_url", cfg.proxy_url)
+
+        tk.Label(body, text="转写/摘要 Prompt：", bg=theme.color("bg"), fg=theme.color("muted"),
+                 font=(theme.FONT_UI, theme.FONT_SIZE_SMALL), anchor=tk.W).pack(fill=tk.X, pady=(4, 2))
+        prompt_txt = tk.Text(body, height=4, wrap=tk.WORD, font=(theme.FONT_UI, theme.FONT_SIZE_SMALL))
+        prompt_txt.insert("1.0", cfg.custom_prompt)
+        prompt_txt.pack(fill=tk.X, pady=(0, 8))
+
+        def on_save() -> None:
+            for k, v in vars_map.items():
+                setattr(self.ai_config, k, v.get().strip())
+            self.ai_config.custom_prompt = prompt_txt.get("1.0", tk.END).strip() or ait.DEFAULT_PROMPT
+            ait.save_config(AI_CONFIG_FILE, self.ai_config)
+            self.ai_status_var.set("API 配置已保存到本地 ai_config.json")
+            win.destroy()
+
+        btns = tk.Frame(body, bg=theme.color("bg"))
+        btns.pack(fill=tk.X)
+        tk.Label(btns, text="配置仅保存在本地 ai_config.json，绝不上传 GitHub",
+                 bg=theme.color("bg"), fg=theme.color("faint"),
+                 font=(theme.FONT_UI, theme.FONT_SIZE_SMALL)).pack(side=tk.LEFT)
+        ui.QuietButton(btns, "取消", win.destroy).pack(side=tk.RIGHT, padx=(6, 0))
+        ui.QuietButton(btns, "保存配置", on_save, primary=True).pack(side=tk.RIGHT)
+
+    def _on_ai_run(self) -> None:
+        if self._ai_busy:
+            return
+        idx = self.ai_file_cmb.current()
+        if idx < 0 or idx >= len(self._ai_audio_paths):
+            messagebox.showwarning("未选择录音", "请先录制/导出一段录音，或点击「选文件…」选择音频文件。")
+            return
+        audio_path = self._ai_audio_paths[idx]
+        self.ai_config.set_current_model(self.ai_model_var.get())
+        ait.save_config(AI_CONFIG_FILE, self.ai_config)
+
+        self._ai_busy = True
+        self.ai_status_var.set(f"准备分析 {audio_path.name}…")
+        self.ai_result_txt.delete("1.0", tk.END)
+        self.ai_result_txt.insert("1.0", f"正在处理：{audio_path.name} …\n")
+
+        cfg_snapshot = ait.AiConfig(**self.ai_config.__dict__)
+
+        def worker() -> None:
+            try:
+                result = ait.transcribe_and_summarize(
+                    audio_path,
+                    cfg_snapshot,
+                    on_progress=lambda msg: self._dispatcher.submit(
+                        lambda m=msg: self.ai_status_var.set(m)
+                    ),
+                )
+                md_path = audio_path.with_suffix(".md")
+                md_path.write_text(result, encoding="utf-8")
+                self._dispatcher.submit(lambda: self._on_ai_done(result, md_path))
+            except Exception as exc:  # noqa: BLE001
+                err_msg = str(exc)
+                self._dispatcher.submit(lambda: self._on_ai_error(err_msg))
+
+        threading.Thread(target=worker, daemon=True, name="AiTranscribeWorker").start()
+
+    def _on_ai_done(self, text: str, md_path: Path) -> None:
+        self._ai_busy = False
+        self.ai_result_txt.delete("1.0", tk.END)
+        self.ai_result_txt.insert("1.0", text)
+        self.ai_status_var.set(f"完成！已自动保存：{md_path.name}")
+        self._parse_line(f"AI 转写完成：{md_path.name}")
+
+    def _on_ai_error(self, err_msg: str) -> None:
+        self._ai_busy = False
+        self.ai_status_var.set(f"失败：{err_msg[:90]}")
+        self.ai_result_txt.delete("1.0", tk.END)
+        self.ai_result_txt.insert("1.0", f"[错误]\n{err_msg}\n\n提示：请点击「API 配置…」检查 API Key、Base URL 与代理设置。")
+
+    def _on_ai_copy(self) -> None:
+        text = self.ai_result_txt.get("1.0", tk.END).strip()
+        if not text:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.ai_status_var.set("已复制转写与摘要到剪贴板")
+
+    def _on_ai_save_md(self) -> None:
+        text = self.ai_result_txt.get("1.0", tk.END).strip()
+        if not text:
+            return
+        path = filedialog.asksaveasfilename(
+            title="保存转写与摘要",
+            initialdir=str(_app_dir() / "out" / "recordings"),
+            defaultextension=".md",
+            filetypes=[("Markdown 文档", "*.md"), ("文本文件", "*.txt")],
+            parent=self.root,
+        )
+        if path:
+            Path(path).write_text(text, encoding="utf-8")
+            self.ai_status_var.set(f"已保存到：{Path(path).name}")
 
     def _build_hex_panel(self, parent: Any) -> None:
         """右栏「高级工具」：默认折叠，点标题展开手写字节与静默监听。
@@ -1470,6 +1729,7 @@ class App:
             if saved_path:
                 self._f048_last_saved_path = saved_path
                 self.f048_status_var.set(f"{e.text} | {saved_path}")
+                self._ai_refresh_files(select_path=saved_path)
             else:
                 self.f048_status_var.set(e.text)
             self._parse_line(e.text)
