@@ -516,6 +516,9 @@ class App:
         self.overview_inner: dict[str, tk.Frame] = {}
         self._overview_grid = grid
 
+        # F048 板载录音管理（实验面板）
+        self._build_f048_recording_panel(box)
+
         # 原始 Hex 放右栏：左栏已排满，右栏在状态表下面还有一大片空白。
         # 把「手写字节」这种宽表格性质的输入搬过来，右侧就从「只读总览」变成
         # 「总览 + 高级工具」，两栏高度也平衡了。
@@ -535,6 +538,85 @@ class App:
                  anchor=tk.W, justify=tk.LEFT).pack(
             fill=tk.X, padx=theme.PANEL_PADX,
             pady=(0, theme.PANEL_PADY))
+
+    def _build_f048_recording_panel(self, parent: Any) -> None:
+        """右栏「F048 板载录音管理（实验）」：查询剩余空间、文件列表、启停内录与导出 WAV。"""
+        tk.Frame(parent, bg=theme.color("border"), height=1).pack(
+            fill=tk.X, padx=theme.PANEL_PADX, pady=(theme.SPACE["md"], theme.SPACE["sm"]))
+
+        head = tk.Frame(parent, bg=theme.color("card"))
+        head.pack(fill=tk.X, padx=theme.PANEL_PADX, pady=(0, theme.SPACE["xs"]))
+        tk.Label(head, text="F048 板载录音（实验）", bg=theme.color("card"), fg=theme.color("text"),
+                 font=(theme.FONT_UI, theme.FONT_SIZE_BASE, "bold")).pack(side=tk.LEFT)
+        self.f048_surplus_var = tk.StringVar(value="剩余空间：--")
+        tk.Label(head, textvariable=self.f048_surplus_var, bg=theme.color("card"),
+                 fg=theme.color("muted"), font=(theme.FONT_UI, theme.FONT_SIZE_SMALL)).pack(side=tk.RIGHT)
+
+        row1 = tk.Frame(parent, bg=theme.color("card"))
+        row1.pack(fill=tk.X, padx=theme.PANEL_PADX, pady=(0, theme.SPACE["xs"]))
+        ui.QuietButton(row1, "查剩余空间", self._on_f048_surplus).pack(side=tk.LEFT, padx=(0, 6))
+        ui.QuietButton(row1, "刷新文件列表", self._on_f048_list_files).pack(side=tk.LEFT, padx=(0, 6))
+        ui.QuietButton(row1, "开始内录", self._on_f048_start_record).pack(side=tk.LEFT, padx=(0, 6))
+        ui.QuietButton(row1, "停止内录", self._on_f048_stop_record).pack(side=tk.LEFT)
+
+        self._f048_files_data: list[Any] = []
+        self.f048_listbox = tk.Listbox(
+            parent, height=4, bg=theme.color("surface"), fg=theme.color("text"),
+            selectbackground=theme.color("accent"), selectforeground="#FFFFFF",
+            relief=tk.FLAT, highlightthickness=1, highlightbackground=theme.color("border"),
+            font=(theme.FONT_MONO, theme.FONT_SIZE_SMALL),
+        )
+        self.f048_listbox.pack(fill=tk.X, padx=theme.PANEL_PADX, pady=(0, theme.SPACE["xs"]))
+
+        row2 = tk.Frame(parent, bg=theme.color("card"))
+        row2.pack(fill=tk.X, padx=theme.PANEL_PADX, pady=(0, theme.SPACE["xs"]))
+        ui.QuietButton(row2, "下载选中为 WAV", self._on_f048_download).pack(side=tk.LEFT, padx=(0, 6))
+        ui.QuietButton(row2, "打开录音目录", self._on_f048_open_dir).pack(side=tk.LEFT, padx=(0, 6))
+        ui.QuietButton(row2, "清空耳机录音", self._on_f048_delete_all).pack(side=tk.RIGHT)
+
+        self.f048_status_var = tk.StringVar(value="就绪（连接 F048 BLE 地址后点击刷新文件列表）")
+        tk.Label(parent, textvariable=self.f048_status_var, bg=theme.color("card"),
+                 fg=theme.color("faint"), font=(theme.FONT_UI, theme.FONT_SIZE_SMALL),
+                 anchor=tk.W).pack(fill=tk.X, padx=theme.PANEL_PADX, pady=(0, theme.SPACE["xs"]))
+
+    def _on_f048_surplus(self) -> None:
+        self.worker.submit(Command("f048_surplus"))
+
+    def _on_f048_list_files(self) -> None:
+        self.f048_status_var.set("正在拉取左右耳录音文件列表…")
+        self.worker.submit(Command("f048_list_files"))
+
+    def _on_f048_start_record(self) -> None:
+        self.f048_status_var.set("已发送开始耳机内录指令…")
+        self.worker.submit(Command("f048_start_record"))
+
+    def _on_f048_stop_record(self) -> None:
+        self.f048_status_var.set("已发送停止耳机内录指令…")
+        self.worker.submit(Command("f048_stop_record"))
+
+    def _on_f048_download(self) -> None:
+        sel = self.f048_listbox.curselection()
+        if not sel:
+            self.f048_status_var.set("请先在列表中选中一条录音")
+            return
+        idx = sel[0]
+        if idx < 0 or idx >= len(self._f048_files_data):
+            return
+        item = self._f048_files_data[idx]
+        self.worker.submit(Command("f048_download_file", item))
+
+    def _on_f048_open_dir(self) -> None:
+        rec_dir = _app_dir() / "out" / "recordings"
+        rec_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(rec_dir))  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001
+            self.f048_status_var.set(f"打开目录失败：{exc}")
+
+    def _on_f048_delete_all(self) -> None:
+        if messagebox.askyesno("清空耳机录音", "确认清空耳机板载存储中的全部录音文件吗？此操作不可撤销。"):
+            self.worker.submit(Command("f048_delete_all"))
+            self.f048_status_var.set("已发送清空耳机录音指令")
 
     def _build_hex_panel(self, parent: Any) -> None:
         """右栏「高级工具」：默认折叠，点标题展开手写字节与静默监听。
@@ -1112,6 +1194,22 @@ class App:
                     "音乐/视频档需要 GAIA 机型")
             elif not ok:
                 self.status.set(f"{name} 被耳机拒绝")
+            self._parse_line(e.text)
+        elif e.kind == "f048_surplus":
+            self.f048_surplus_var.set(e.text)
+            self._parse_line(f"F048 录音空间：{e.text}")
+        elif e.kind == "f048_files":
+            files = list(e.payload or [])
+            self._f048_files_data = files
+            self.f048_listbox.delete(0, tk.END)
+            for item in files:
+                self.f048_listbox.insert(tk.END, item.display_line())
+            self.f048_status_var.set(e.text if files else "耳机内暂无板载录音文件")
+            self._parse_line(f"F048 文件列表：{e.text}")
+        elif e.kind == "f048_progress":
+            self.f048_status_var.set(e.text)
+        elif e.kind == "f048_saved":
+            self.f048_status_var.set(e.text)
             self._parse_line(e.text)
 
     def _append(self, tag: str, clock: str, text: str) -> None:

@@ -29,11 +29,13 @@ from bleak import BleakClient, BleakScanner
 from bleak.exc import BleakError
 
 from ble_connect import DeviceCache, connect_fast
+import f048_recording as f048rec
 from fiil_protocol import (
     CHAR_NOTIFY_UUID,
     CHAR_WRITE_UUID,
     FiilProtocol,
     Frame,
+    build_frame,
 )
 
 # ----------------------------------------------------------------------------
@@ -256,6 +258,14 @@ class BleWorker(threading.Thread):
         # 扫描时长/连接超时由设置页下发（默认值与 v1.1.0 一致）
         self.scan_timeout: float = 8.0
         self.connect_timeout: float = 20.0
+        # F048 板载录音（0x55AA 通道）状态
+        self._rx_55aa_buf: bytes = b""
+        self._f048_msg_id: int = 0
+        self._f048_reassembler = f048rec.SplitReassembler()
+        self._f048_inited: bool = False
+        self._f048_files: list[f048rec.DeviceAudioFile] = []
+        self._f048_downloading: f048rec.DeviceAudioFile | None = None
+        self._f048_dl_buf = bytearray()
 
     # -- 对外 ---------------------------------------------------------------
     def submit(self, cmd: Command) -> None:
@@ -338,8 +348,51 @@ class BleWorker(threading.Thread):
             scan_timeout, connect_timeout = cmd.payload  # type: ignore[misc]
             self.scan_timeout = float(scan_timeout)
             self.connect_timeout = float(connect_timeout)
+        elif cmd.kind == "f048_surplus":
+            frame = build_frame(3, 2, b"", self.protocol._next_seq())  # noqa: SLF001
+            await self._send_raw("F048_GET_SURPLUS", frame)
+        elif cmd.kind == "f048_list_files":
+            await self._f048_ensure_handshake()
+            self._f048_files = []
+            for ch in (1, 2):
+                mid = self._next_f048_msg_id()
+                await self._send_raw(f"F048_LIST_FILES(ch={ch})", f048rec.build_get_file_list(ch, mid))
+                await asyncio.sleep(0.35)
+        elif cmd.kind == "f048_start_record":
+            await self._f048_ensure_handshake()
+            mid = self._next_f048_msg_id()
+            await self._send_raw("F048_START_RECORD", f048rec.build_start_device_record(mid))
+        elif cmd.kind == "f048_stop_record":
+            await self._f048_ensure_handshake()
+            mid = self._next_f048_msg_id()
+            await self._send_raw("F048_STOP_RECORD", f048rec.build_stop_device_record(mid))
+        elif cmd.kind == "f048_download_file":
+            audio_file: f048rec.DeviceAudioFile = cmd.payload
+            await self._f048_ensure_handshake()
+            self._f048_downloading = audio_file
+            self._f048_dl_buf = bytearray()
+            mid = self._next_f048_msg_id()
+            self._emit("f048_progress", f"请求下载 {audio_file.name}…", {"percent": 0, "file": audio_file.name})
+            await self._send_raw(f"F048_DOWNLOAD({audio_file.name})", f048rec.build_download_file(audio_file, mid))
+        elif cmd.kind == "f048_delete_all":
+            frame = build_frame(2, 5, b"\x02", self.protocol._next_seq())  # noqa: SLF001
+            await self._send_raw("F048_DELETE_ALL", frame)
         else:
             self._emit("error", f"未知命令 {cmd.kind}")
+
+    def _next_f048_msg_id(self) -> int:
+        self._f048_msg_id = (self._f048_msg_id + 1) & 0xFFFF
+        if self._f048_msg_id == 0:
+            self._f048_msg_id = 1
+        return self._f048_msg_id
+
+    async def _f048_ensure_handshake(self) -> None:
+        if self._f048_inited:
+            return
+        mid = self._next_f048_msg_id()
+        await self._send_raw("F048_55AA_INIT", f048rec.build_55aa_handshake(mid))
+        self._f048_inited = True
+        await asyncio.sleep(0.35)
 
     async def _call(self, cmd: Command) -> None:
         """调用 FiilProtocol 上的无参方法组帧后发送。
@@ -576,6 +629,11 @@ class BleWorker(threading.Thread):
             self.client = None
         self._emit("conn", "未连接", {"connected": False})
         self._emit("state", "未连接")
+        self._f048_inited = False
+        self._f048_downloading = None
+        self._f048_dl_buf = bytearray()
+        self._rx_55aa_buf = b""
+        self._f048_reassembler.clear()
         self._closing = False
 
     # -- 发送 ---------------------------------------------------------------
@@ -647,9 +705,90 @@ class BleWorker(threading.Thread):
     # -- 接收 ---------------------------------------------------------------
     def _on_notify(self, _char: Any, data: bytearray) -> None:
         chunk = bytes(data)
-        frames = self.protocol.feed(chunk)
-        for f in frames:
-            self._emit_frame(f)
+        inners, non_55aa = f048rec.extract_55aa_from_buffer(self._rx_55aa_buf + chunk)
+        # 若末尾存在尚未收齐的 55 AA 半包，留在 _rx_55aa_buf；其余字节交给 Mate 解析器
+        split_idx = non_55aa.find(f048rec.HEADER_55AA)
+        if split_idx >= 0:
+            mate_bytes = non_55aa[:split_idx]
+            self._rx_55aa_buf = non_55aa[split_idx:]
+        else:
+            mate_bytes = non_55aa
+            self._rx_55aa_buf = b""
+
+        for inner in inners:
+            self._on_55aa_inner(inner)
+
+        if mate_bytes:
+            frames = self.protocol.feed(mate_bytes)
+            for f in frames:
+                self._emit_frame(f)
+
+    def _on_55aa_inner(self, inner: bytes) -> None:
+        self._emit("rx", f"{'55AA inner len=' + str(len(inner)):<34} {inner.hex(' ').upper()}")
+        parsed = f048rec.parse_inner_frame(inner)
+        if parsed is None:
+            return
+        full = self._f048_reassembler.feed(parsed)
+        if full is None:
+            return
+        if full.cmd_type == f048rec.CMD_TYPE_INIT:
+            self._f048_inited = True
+            self._emit("log", f"[F048] 0x55AA 通道握手应答：msgId={full.msg_id} payload={full.payload.hex(' ').upper()}")
+            return
+        if full.cmd_type != f048rec.CMD_TYPE_AUDIO or not full.payload:
+            return
+        sub = full.payload[0]
+        if sub == f048rec.SUB_FILE_LIST_RESP:
+            status, total_bytes, files = f048rec.parse_file_list_response(full.payload)
+            if status != 0:
+                self._emit("log", f"[F048] 获取文件列表返回错误码：{status}")
+                return
+            # 合并左右耳列表（按 ear_channel + name 去重）
+            existing = {(x.ear_channel, x.name) for x in self._f048_files}
+            for item in files:
+                if (item.ear_channel, item.name) not in existing:
+                    self._f048_files.append(item)
+                    existing.add((item.ear_channel, item.name))
+            self._emit("log", f"[F048] 获取到 {len(files)} 条板载录音（总计 {total_bytes}B）")
+            self._emit("f048_files", f"共 {len(self._f048_files)} 条板载录音", list(self._f048_files))
+        elif sub == f048rec.SUB_DOWNLOAD_START:
+            self._f048_dl_buf = bytearray()
+            self._emit("f048_progress", "耳机开始传输录音…", {"percent": 1})
+        elif sub == f048rec.SUB_FILE_DATA:
+            parsed_chunk = f048rec.parse_download_chunk(full.payload)
+            if parsed_chunk is None:
+                return
+            pkg_seq_bytes, _flag, opus_data = parsed_chunk
+            if len(opus_data) % f048rec.OPUS_FRAME_BYTES == 0:
+                self._f048_dl_buf.extend(opus_data)
+                if self._f048_downloading and self._f048_downloading.file_size > 0:
+                    pct = min(100, int(len(self._f048_dl_buf) * 100 / self._f048_downloading.file_size))
+                    self._emit(
+                        "f048_progress",
+                        f"下载中 {pct}% ({len(self._f048_dl_buf)}/{self._f048_downloading.file_size}B)",
+                        {"percent": pct},
+                    )
+            ack = f048rec.build_download_chunk_ack(full.msg_id, pkg_seq_bytes)
+            if self.loop is not None:
+                asyncio.run_coroutine_threadsafe(self._send_raw("F048_DL_ACK", ack), self.loop)
+        elif sub in (f048rec.SUB_DOWNLOAD_END, f048rec.SUB_DOWNLOAD_END_ACK):
+            status = full.payload[1] if len(full.payload) > 1 else 0
+            if sub == f048rec.SUB_DOWNLOAD_END and self.loop is not None:
+                end_ack = f048rec.build_download_end_ack(full.msg_id)
+                asyncio.run_coroutine_threadsafe(self._send_raw("F048_DL_END_ACK", end_ack), self.loop)
+            target = self._f048_downloading
+            raw_bytes = bytes(self._f048_dl_buf)
+            self._f048_downloading = None
+            self._f048_dl_buf = bytearray()
+            if status == 0 and raw_bytes:
+                out_dir = Path(__file__).resolve().parent / "out" / "recordings"
+                base = f"f048_{target.ear_channel}_{target.name}" if target else "f048_recording"
+                opus_p, ogg_p, wav_p = f048rec.save_recording_files(raw_bytes, out_dir, base)
+                msg = f"导出成功：{wav_p.name if wav_p else ogg_p.name} ({len(raw_bytes)}B)"
+                self._emit("log", f"[F048] {msg} -> {out_dir}")
+                self._emit("f048_saved", msg, {"opus": str(opus_p), "ogg": str(ogg_p), "wav": str(wav_p) if wav_p else ""})
+            else:
+                self._emit("error", f"F048 录音下载结束异常：status={status}, bytes={len(raw_bytes)}")
 
     def _emit_frame(self, f: Frame) -> None:
         # 静默监听期间统计条数（60s 静默监听的「共 N 条」就靠它）
@@ -657,6 +796,13 @@ class BleWorker(threading.Thread):
             self._listen_count += 1
         self._emit("rx", f"{f.describe():<34} {f.hex()}")
         # 语义化解析结果单独推给 GUI
+        if f.cid == 3 and f.cmd == 2:
+            surplus = f048rec.parse_record_surplus(f.payload)
+            if surplus is not None:
+                lb, rb, lm, rm = surplus
+                text = f"左耳剩余 {lm} 分钟 / 右耳剩余 {rm} 分钟"
+                self._emit("f048_surplus", text, {"left_min": lm, "right_min": rm, "left_bytes": lb, "right_bytes": rb})
+                return
         if f.cid == 39 and f.cmd is not None:
             self._interpret_query(f)
         elif f.is_notify:
