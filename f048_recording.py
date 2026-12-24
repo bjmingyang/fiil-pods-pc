@@ -42,6 +42,115 @@ OPUS_SAMPLE_RATE = 16000
 OPUS_FRAME_SAMPLES_16K = 320
 OPUS_FRAME_SAMPLES_48K = 960  # Ogg Opus granule position 固定按 48kHz 计
 
+# ----------------------------------------------------------------------------
+# F048 官方配置常量（反编译自 F048StyleFragment / F048SetFragment / F48RecordingSettingActivity）
+# ----------------------------------------------------------------------------
+
+#: F048 EQ 模式编号 -> 官方中文名（values-zh/arrays.xml preset_sound_name + F048StyleFragment）
+F048_EQ_MODES: dict[int, str] = {
+    0: "原声",
+    1: "低音",
+    2: "高音",
+    3: "怀旧",
+    4: "爵士",
+    5: "轻柔",
+    6: "剧院",
+    7: "金属",
+    8: "流行",
+    9: "R&B",
+    10: "舞曲",
+    11: "摇滚",
+    12: "电子",
+    13: "重低",
+    14: "律动",
+    15: "自定义",
+}
+
+#: F048 自定义 5 段 EQ 频点（res/values/arrays.xml f045_customize_eq）
+F048_EQ_BANDS: tuple[str, ...] = ("63Hz", "250Hz", "1kHz", "4kHz", "8kHz")
+
+#: F048 触控按键动作表（F45SelectOperateDialog + values/arrays.xml f45_select_operate_ear）
+F048_KEY_ACTIONS: dict[int, str] = {
+    0: "无操作",
+    2: "语音助手",
+    3: "上一首",
+    4: "下一首",
+    5: "音量加",
+    6: "音量减",
+    7: "播放/暂停",
+    8: "低延时",
+}
+
+#: F048 可自定义手势槽位：(key_index, 标签, GET_KEY 30字节回包中的偏移)
+F048_KEY_SLOTS: tuple[tuple[int, str, int], ...] = (
+    (1, "左耳 · 单击", 2),
+    (3, "左耳 · 双击", 8),
+    (5, "左耳 · 三击", 14),
+    (2, "右耳 · 单击", 5),
+    (4, "右耳 · 双击", 11),
+    (6, "右耳 · 三击", 17),
+)
+
+#: F048 AI 录音存储模式（F48RecordingSettingActivity）
+F048_STORAGE_MODES: dict[int, str] = {
+    0: "自动选择",
+    1: "耳机存储",
+}
+
+
+@dataclass
+class F048EqState:
+    """F048 7 字节 EQ 状态：[band_count(=5), mode(0..15), b0..b4(int8)]。"""
+
+    band_count: int
+    mode: int
+    bands: tuple[int, int, int, int, int]
+
+    @property
+    def mode_label(self) -> str:
+        return F048_EQ_MODES.get(self.mode, f"未知({self.mode})")
+
+    def to_bytes(self) -> bytes:
+        return bytes([self.band_count & 0xFF, self.mode & 0xFF]) + bytes(
+            b & 0xFF for b in self.bands
+        )
+
+
+def parse_f048_eq(payload: bytes) -> F048EqState | None:
+    """解析 F048 GET_EQ(cmd=4) 7 字节回包（F048StyleFragment.b.onRead）。"""
+    if len(payload) < 7:
+        return None
+    band_count = payload[0]
+    mode = payload[1]
+    bands = tuple(struct.unpack_from("5b", payload, 2))
+    return F048EqState(band_count=band_count, mode=mode, bands=bands)  # type: ignore[arg-type]
+
+
+def build_f048_eq_payload(
+    mode: int,
+    bands: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0),
+    band_count: int = 5,
+) -> bytes:
+    """构造 F048 SET_EQ(cid=32) 的 7 字节 payload。"""
+    if len(bands) != 5:
+        raise ValueError("F048 EQ 必须包含 5 个频段增益")
+    clamped = [max(-12, min(12, int(v))) & 0xFF for v in bands]
+    return bytes([band_count & 0xFF, mode & 0xFF, *clamped])
+
+
+def parse_f048_keys(payload: bytes) -> dict[int, int] | None:
+    """解析 F048 GET_KEY(cmd=5) 30 字节回包，返回 {key_index(1..8): action_id}。"""
+    if len(payload) < 24:
+        return None
+    # 实机回包格式与 F048SetFragment.a.onRead 一致：
+    # 每 3 字节一组 [keyId, len=1, action]，偏移 2/5/8/11/14/17/20/23 对应 key 1..8
+    out: dict[int, int] = {}
+    for key_index, _label, offset in F048_KEY_SLOTS:
+        out[key_index] = payload[offset]
+    out[7] = payload[20]
+    out[8] = payload[23]
+    return out
+
 
 @dataclass
 class DeviceAudioFile:

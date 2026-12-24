@@ -266,6 +266,11 @@ class BleWorker(threading.Thread):
         self._f048_files: list[f048rec.DeviceAudioFile] = []
         self._f048_downloading: f048rec.DeviceAudioFile | None = None
         self._f048_dl_buf = bytearray()
+        # F048 实时 BLE 录音流（subCmd=0x18）状态
+        self._f048_live_recording: bool = False
+        self._f048_live_buf = bytearray()
+        self._f048_live_last_emit: float = 0.0
+        self._f048_list_evt: asyncio.Event | None = None
 
     # -- 对外 ---------------------------------------------------------------
     def submit(self, cmd: Command) -> None:
@@ -355,9 +360,14 @@ class BleWorker(threading.Thread):
             await self._f048_ensure_handshake()
             self._f048_files = []
             for ch in (1, 2):
+                self._f048_list_evt = asyncio.Event()
                 mid = self._next_f048_msg_id()
                 await self._send_raw(f"F048_LIST_FILES(ch={ch})", f048rec.build_get_file_list(ch, mid))
-                await asyncio.sleep(0.35)
+                try:
+                    await asyncio.wait_for(self._f048_list_evt.wait(), timeout=2.5)
+                except asyncio.TimeoutError:
+                    pass
+                await asyncio.sleep(0.2)
         elif cmd.kind == "f048_start_record":
             await self._f048_ensure_handshake()
             mid = self._next_f048_msg_id()
@@ -377,8 +387,63 @@ class BleWorker(threading.Thread):
         elif cmd.kind == "f048_delete_all":
             frame = build_frame(2, 5, b"\x02", self.protocol._next_seq())  # noqa: SLF001
             await self._send_raw("F048_DELETE_ALL", frame)
+        elif cmd.kind == "f048_query_all":
+            await self._f048_query_official_states()
+        elif cmd.kind == "f048_set_storage_mode":
+            mode = int(cmd.payload) & 0xFF
+            label = f048rec.F048_STORAGE_MODES.get(mode, str(mode))
+            frame = build_frame(2, 6, bytes([mode]), self.protocol._next_seq())  # noqa: SLF001
+            await self._send_raw(f"F048_SET_STORAGE({label})", frame)
+        elif cmd.kind == "f048_set_pilot_lamp":
+            on = bool(cmd.payload)
+            frame = build_frame(2, 16, bytes([1 if on else 0]), self.protocol._next_seq())  # noqa: SLF001
+            await self._send_raw(f"F048_SET_PILOT_LAMP={'1' if on else '0'}", frame)
+        elif cmd.kind == "f048_set_call_auto_record":
+            on = bool(cmd.payload)
+            frame = build_frame(2, 17, bytes([1 if on else 0]), self.protocol._next_seq())  # noqa: SLF001
+            await self._send_raw(f"F048_SET_CALL_AUTO_REC={'1' if on else '0'}", frame)
+        elif cmd.kind == "f048_set_key":
+            key_idx, action_id, label = cmd.payload  # type: ignore[misc]
+            frame = self.protocol.set_key(int(key_idx), int(action_id))
+            await self._send_raw(label, frame)
+        elif cmd.kind == "f048_set_eq":
+            eq_bytes, label = cmd.payload  # type: ignore[misc]
+            frame = self.protocol.set_eq_raw(bytes(eq_bytes))
+            await self._send_raw(label, frame)
+        elif cmd.kind == "f048_media":
+            action = str(cmd.payload)
+            mapping = {
+                "play": ("播放", self.protocol.set_media_play),
+                "pause": ("暂停", self.protocol.set_media_pause),
+                "prev": ("上一首", self.protocol.set_media_prev),
+                "next": ("下一首", self.protocol.set_media_next),
+                "vol_up": ("音量加", self.protocol.set_volume_up),
+                "vol_down": ("音量减", self.protocol.set_volume_down),
+            }
+            if action in mapping:
+                lbl, fn = mapping[action]
+                await self._send_raw(f"MEDIA_{lbl}", fn())
+        elif cmd.kind == "f048_reset":
+            await self._send_raw("SET_RESET（恢复出厂）", self.protocol.set_reset())
         else:
             self._emit("error", f"未知命令 {cmd.kind}")
+
+    async def _f048_query_official_states(self) -> None:
+        """依次查询 F048 官方扩展状态（按键、EQ、录音剩余空间、录音设置）。"""
+        queries = (
+            ("GET_KEY", self.protocol.request_key_config()),
+            ("GET_EQ", self.protocol.request_eq()),
+            ("F048_GET_SURPLUS", build_frame(3, 2, b"", self.protocol._next_seq())),  # noqa: SLF001
+            ("F048_GET_STORAGE_MODE", build_frame(3, 6, b"", self.protocol._next_seq())),  # noqa: SLF001
+            ("F048_GET_PILOT_LAMP", build_frame(3, 16, b"", self.protocol._next_seq())),  # noqa: SLF001
+            ("F048_GET_CALL_AUTO_REC", build_frame(3, 17, b"", self.protocol._next_seq())),  # noqa: SLF001
+            ("F048_GET_AUDIO_STATE", build_frame(3, 1, b"", self.protocol._next_seq())),  # noqa: SLF001
+        )
+        for name, frame in queries:
+            if self.client is None or not self.client.is_connected:
+                return
+            await self._send_raw(name, frame)
+            await asyncio.sleep(0.2)
 
     def _next_f048_msg_id(self) -> int:
         self._f048_msg_id = (self._f048_msg_id + 1) & 0xFFFF
@@ -632,6 +697,8 @@ class BleWorker(threading.Thread):
         self._f048_inited = False
         self._f048_downloading = None
         self._f048_dl_buf = bytearray()
+        self._f048_live_recording = False
+        self._f048_live_buf = bytearray()
         self._rx_55aa_buf = b""
         self._f048_reassembler.clear()
         self._closing = False
@@ -738,7 +805,51 @@ class BleWorker(threading.Thread):
         if full.cmd_type != f048rec.CMD_TYPE_AUDIO or not full.payload:
             return
         sub = full.payload[0]
+        if sub == 0x01:
+            # 开始录音应答：01 <status> ...（status==0 表示开始成功，随后耳机推送 0x18 实时 Opus 流）
+            status = full.payload[1] if len(full.payload) > 1 else 0
+            if status == 0:
+                self._f048_live_recording = True
+                self._f048_live_buf = bytearray()
+                self._f048_live_last_emit = 0.0
+                self._emit("log", "[F048] 实时 BLE 录音已启动（接收 0x18 Opus 音频流）")
+                self._emit("f048_progress", "实时录音中：0.0 秒…", {"percent": 0})
+            else:
+                self._emit("error", f"F048 启动录音被拒绝：status={status}")
+            return
+        if sub == f048rec.SUB_AUDIO_STREAM:
+            # 实时 BLE Opus 音频流：payload[0]=0x18, payload[1:]=N*40B Raw Opus 帧
+            opus_chunk = full.payload[1:]
+            if opus_chunk and len(opus_chunk) % f048rec.OPUS_FRAME_BYTES == 0:
+                self._f048_live_recording = True
+                self._f048_live_buf.extend(opus_chunk)
+                now = time.time()
+                if now - self._f048_live_last_emit >= 0.4:
+                    self._f048_live_last_emit = now
+                    secs = len(self._f048_live_buf) / 2000.0
+                    kb = len(self._f048_live_buf) / 1024.0
+                    self._emit("f048_progress", f"实时录音中：{secs:.1f} 秒 ({kb:.1f} KB)", {"seconds": secs})
+            return
+        if sub == 0x03:
+            # 停止录音应答：03 <status>
+            raw_live = bytes(self._f048_live_buf)
+            self._f048_live_recording = False
+            self._f048_live_buf = bytearray()
+            if raw_live:
+                out_dir = Path(__file__).resolve().parent / "out" / "recordings"
+                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                base = f"f048_live_{ts}"
+                opus_p, ogg_p, wav_p = f048rec.save_recording_files(raw_live, out_dir, base)
+                secs = len(raw_live) / 2000.0
+                msg = f"实时录音已保存：{wav_p.name if wav_p else ogg_p.name} ({secs:.1f}秒, {len(raw_live)}B)"
+                self._emit("log", f"[F048] {msg} -> {out_dir}")
+                self._emit("f048_saved", msg, {"opus": str(opus_p), "ogg": str(ogg_p), "wav": str(wav_p) if wav_p else ""})
+            else:
+                self._emit("f048_progress", "录音已停止（无实时音频流数据）", {})
+            return
         if sub == f048rec.SUB_FILE_LIST_RESP:
+            if self._f048_list_evt is not None:
+                self._f048_list_evt.set()
             status, total_bytes, files = f048rec.parse_file_list_response(full.payload)
             if status != 0:
                 self._emit("log", f"[F048] 获取文件列表返回错误码：{status}")
@@ -802,6 +913,28 @@ class BleWorker(threading.Thread):
                 lb, rb, lm, rm = surplus
                 text = f"左耳剩余 {lm} 分钟 / 右耳剩余 {rm} 分钟"
                 self._emit("f048_surplus", text, {"left_min": lm, "right_min": rm, "left_bytes": lb, "right_bytes": rb})
+                return
+        if f.cid == 3 and f.cmd == 6 and f.payload:
+            mode = f.payload[0]
+            label = f048rec.F048_STORAGE_MODES.get(mode, f"未知({mode})")
+            self._emit("log", f"[F048] 录音存储模式：{label}")
+            self._emit("f048_storage_mode", label, {"mode": mode, "label": label})
+            return
+        if f.cid == 3 and f.cmd == 16 and f.payload:
+            on = f.payload[0] == 1
+            self._emit("log", f"[F048] 录音指示灯：{'开' if on else '关'}")
+            self._emit("f048_pilot_lamp", "开" if on else "关", {"on": on})
+            return
+        if f.cid == 3 and f.cmd == 17 and f.payload:
+            on = f.payload[0] == 1
+            self._emit("log", f"[F048] 通话自动录音：{'开' if on else '关'}")
+            self._emit("f048_call_auto_record", "开" if on else "关", {"on": on})
+            return
+        if f.cid == 3 and f.cmd == 1 and len(f.payload) >= 2:
+            l_st, r_st = f.payload[0], f.payload[1]
+            rec = ((l_st & 0x80) != 0) or ((r_st & 0x80) != 0)
+            self._emit("f048_audio_state", "录音中" if rec else "空闲", {"left": l_st, "right": r_st, "recording": rec})
+            if not f.is_notify:
                 return
         if f.cid == 39 and f.cmd is not None:
             self._interpret_query(f)
@@ -867,9 +1000,13 @@ class BleWorker(threading.Thread):
                     # 不能直接 await，用 create_task 投递到当前事件循环。
                     if first_time:
                         try:
-                            asyncio.get_running_loop().create_task(
+                            loop = asyncio.get_running_loop()
+                            loop.create_task(
                                 self._send_raw("GET_BATTERY（补读型号后）",
                                                self.protocol.request_battery()))
+                            if self._guess_ear_type() == 48:
+                                self._emit("f048_detected", name, {"ear_type": 48, "name": name})
+                                loop.create_task(self._f048_query_official_states())
                         except RuntimeError:
                             pass  # 没有运行中的 loop（理论上不会发生），忽略即可
             elif q == 12:
@@ -921,6 +1058,14 @@ class BleWorker(threading.Thread):
                 self._emit("ldac", f"LDAC：{'开' if on else '关'}", {"on": on})
             elif q == 4:
                 self._emit("log", f"EQ 曲线（{len(f.payload)}B）：{f.payload.hex(' ')}")
+                eq_state = f048rec.parse_f048_eq(f.payload)
+                if eq_state is not None and len(f.payload) == 7:
+                    self._emit("f048_eq", f"EQ：{eq_state.mode_label}", eq_state)
+            elif q == 5:
+                self._emit("log", f"触控按键配置（{len(f.payload)}B）：{f.payload.hex(' ')}")
+                keys = f048rec.parse_f048_keys(f.payload)
+                if keys is not None:
+                    self._emit("f048_keys", "已读取触控按键配置", keys)
         except Exception as e:  # noqa: BLE001
             self._emit("log", f"（解析 cmd={q} 时出错：{e}）")
 

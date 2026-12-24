@@ -70,6 +70,7 @@ class Cid(IntEnum):
     SET_PARAM = 1        # f.java setChangLan/setTone/setEQAdaptive/...
     SET_EQ = 32          # f.java setEQ
     SET_MUSIC = 33       # f.java setMusicStatus/setNextMusic/setPreviousMusic/setAddVolume
+    SET_KEY = 34         # e.java setKey（触控按键自定义）
     SET_RESET = 36       # f.java setReset
     SET_LATENCY = 37     # f.java setLowDelay
     SET_WEAR = 38        # 佩戴检测开关（F051/F053）
@@ -703,6 +704,14 @@ class FiilProtocol:
         """播放/暂停。特征值 ff17。帧 `xx 21 01 00 03 02 01 01`。CONFIRMED。"""
         return build_frame(int(Cid.SET_MUSIC), 2, bytes([1, 0x01, 0x01]), self._next_seq())
 
+    def set_media_play(self) -> bytes:
+        """播放（FIILF048Command.setMusicStatus(true) -> cid=33, cmd=2）。"""
+        return build_frame(int(Cid.SET_MUSIC), 2, b"", self._next_seq())
+
+    def set_media_pause(self) -> bytes:
+        """暂停（FIILF048Command.setMusicStatus(false) -> cid=33, cmd=3）。"""
+        return build_frame(int(Cid.SET_MUSIC), 3, b"", self._next_seq())
+
     def set_media_next(self) -> bytes:
         """下一曲。特征值 ff17。帧 `xx 21 01 00 02 05 00`。CONFIRMED。"""
         return build_frame(int(Cid.SET_MUSIC), 5, b"", self._next_seq())
@@ -710,6 +719,28 @@ class FiilProtocol:
     def set_media_prev(self) -> bytes:
         """上一曲。特征值 ff17。帧 `xx 21 01 00 02 04 00`。CONFIRMED。"""
         return build_frame(int(Cid.SET_MUSIC), 4, b"", self._next_seq())
+
+    def set_volume_up(self) -> bytes:
+        """音量加（FIILF048Command.setAddVolume -> cid=33, cmd=1, payload={1}）。"""
+        return build_frame(int(Cid.SET_MUSIC), 1, bytes([1]), self._next_seq())
+
+    def set_volume_down(self) -> bytes:
+        """音量减（FIILF048Command.setReduceVolume -> cid=33, cmd=1, payload={0}）。"""
+        return build_frame(int(Cid.SET_MUSIC), 1, bytes([0]), self._next_seq())
+
+    def set_key(self, key_index: int, action: int) -> bytes:
+        """自定义触控按键（FIILF048Command.setKey -> cid=34, cmd=key_index, payload={action}）。"""
+        return build_frame(int(Cid.SET_KEY), key_index & 0xFF, bytes([action & 0xFF]), self._next_seq())
+
+    def set_reset(self) -> bytes:
+        """恢复出厂设置（FIILF048Command.setReset -> cid=36, cmd=0）。"""
+        return self._set(Cid.SET_RESET, b"")
+
+    def set_eq_raw(self, payload: bytes) -> bytes:
+        """按机型原始字节写 EQ（F048 为 7 字节：[0x05, mode, b0..b4]；Key Max 为 12 字节）。"""
+        if not payload:
+            raise ValueError("EQ payload 不能为空")
+        return self._set(Cid.SET_EQ, bytes(payload))
 
     def set_eq(self, bands: bytes) -> bytes:
         """写自定义 EQ（12 字节）。

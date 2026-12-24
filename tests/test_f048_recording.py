@@ -76,9 +76,67 @@ def test_raw_opus_to_ogg_structure():
     assert b"OpusTags" in ogg
 
 
+def test_f048_eq_parse_and_build():
+    # 实机 GET_EQ 回包：05 00 00 00 00 00 00（5段、原声模式、全0dB）
+    raw = bytes.fromhex("05 00 00 00 00 00 00")
+    st = rec.parse_f048_eq(raw)
+    assert st is not None
+    assert st.band_count == 5
+    assert st.mode == 0
+    assert st.mode_label == "原声"
+    assert st.bands == (0, 0, 0, 0, 0)
+
+    # 自定义 EQ 含负增益
+    custom = rec.build_f048_eq_payload(15, (-6, -2, 0, 3, 6))
+    assert len(custom) == 7
+    st2 = rec.parse_f048_eq(custom)
+    assert st2 is not None
+    assert st2.mode == 15
+    assert st2.mode_label == "自定义"
+    assert st2.bands == (-6, -2, 0, 3, 6)
+
+
+def test_f048_keys_parse_and_protocol_frames():
+    from fiil_protocol import FiilProtocol
+
+    # 模拟 30 字节 GET_KEY 回包（10组 [keyId, len=1, action]）
+    triples = [
+        (1, 1, 7),  # 左单击 = 播放/暂停
+        (2, 1, 7),  # 右单击 = 播放/暂停
+        (3, 1, 3),  # 左双击 = 上一首
+        (4, 1, 4),  # 右双击 = 下一首
+        (5, 1, 2),  # 左三击 = 语音助手
+        (6, 1, 8),  # 右三击 = 低延时
+        (7, 1, 6),
+        (8, 1, 5),
+        (9, 1, 0),
+        (10, 1, 0),
+    ]
+    payload = b"".join(bytes(t) for t in triples)
+    keys = rec.parse_f048_keys(payload)
+    assert keys == {1: 7, 2: 7, 3: 3, 4: 4, 5: 2, 6: 8, 7: 6, 8: 5}
+
+    proto = FiilProtocol()
+    # SET_KEY: cid=34(0x22), cmd=3(左双击), payload=[4](下一首)
+    f_key = proto.set_key(3, 4)
+    assert f_key == bytes.fromhex("00 22 01 00 03 03 01 04")
+    # SET_EQ_RAW: cid=32(0x20), cmd=0, 7B payload
+    f_eq = proto.set_eq_raw(rec.build_f048_eq_payload(8, (0, 0, 0, 0, 0)))
+    assert f_eq[1:5] == bytes([0x20, 0x01, 0x00, 0x07])
+    assert f_eq[5:] == bytes([0x05, 0x08, 0, 0, 0, 0, 0])
+    # MEDIA & RESET
+    assert proto.set_media_play()[1:] == bytes.fromhex("21 01 00 02 02 00")
+    assert proto.set_media_pause()[1:] == bytes.fromhex("21 01 00 02 03 00")
+    assert proto.set_volume_up()[1:] == bytes.fromhex("21 01 00 03 01 01 01")
+    assert proto.set_volume_down()[1:] == bytes.fromhex("21 01 00 03 01 01 00")
+    assert proto.set_reset()[1:] == bytes.fromhex("24 01 00 00")
+
+
 if __name__ == "__main__":
     test_wrap_and_extract_55aa_mixed_with_mate()
     test_parse_record_surplus()
     test_parse_file_list_response_and_download_req()
     test_raw_opus_to_ogg_structure()
+    test_f048_eq_parse_and_build()
+    test_f048_keys_parse_and_protocol_frames()
     print("ALL F048 RECORDING TESTS PASSED!")

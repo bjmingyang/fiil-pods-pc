@@ -26,6 +26,7 @@ import settings as st
 import ui_state
 import ui_theme as theme
 import ui_widgets as ui
+import f048_recording as f048rec
 from ble_worker import BleWorker, Command, Event
 from fiil_protocol import MafMode
 from log_store import LogStore
@@ -101,6 +102,11 @@ class App:
         self.tone_value: int | None = None
         self.ldac_value: bool | None = None
         self.ldac_unlocked: bool | None = None
+        # F048 官方扩展状态
+        self._is_f048: bool = False
+        self._f048_eq_state: f048rec.F048EqState | None = None
+        self._f048_keys_state: dict[int, int] = {}
+        self._f048_syncing_ui: bool = False
 
         # 托盘与主线程调度：pystray 在自己的线程跑，所有 Tk 动作都排回主线程
         self._dispatch_q: queue.Queue = queue.Queue()
@@ -540,44 +546,187 @@ class App:
             pady=(0, theme.PANEL_PADY))
 
     def _build_f048_recording_panel(self, parent: Any) -> None:
-        """右栏「F048 板载录音管理（实验）」：查询剩余空间、文件列表、启停内录与导出 WAV。"""
+        """右栏「F048 官方功能控制台」：板载录音 & AI 设置、EQ 音效 & 媒体、触控按键 & 更多。"""
         tk.Frame(parent, bg=theme.color("border"), height=1).pack(
             fill=tk.X, padx=theme.PANEL_PADX, pady=(theme.SPACE["md"], theme.SPACE["sm"]))
 
         head = tk.Frame(parent, bg=theme.color("card"))
         head.pack(fill=tk.X, padx=theme.PANEL_PADX, pady=(0, theme.SPACE["xs"]))
-        tk.Label(head, text="F048 板载录音（实验）", bg=theme.color("card"), fg=theme.color("text"),
+        tk.Label(head, text="FIIL GS Links (F048) 官方功能", bg=theme.color("card"), fg=theme.color("text"),
                  font=(theme.FONT_UI, theme.FONT_SIZE_BASE, "bold")).pack(side=tk.LEFT)
-        self.f048_surplus_var = tk.StringVar(value="剩余空间：--")
-        tk.Label(head, textvariable=self.f048_surplus_var, bg=theme.color("card"),
-                 fg=theme.color("muted"), font=(theme.FONT_UI, theme.FONT_SIZE_SMALL)).pack(side=tk.RIGHT)
+        ui.QuietButton(head, "同步 F048 状态", self._on_f048_query_all).pack(side=tk.RIGHT)
 
-        row1 = tk.Frame(parent, bg=theme.color("card"))
-        row1.pack(fill=tk.X, padx=theme.PANEL_PADX, pady=(0, theme.SPACE["xs"]))
+        nb = ttk.Notebook(parent)
+        nb.pack(fill=tk.X, padx=theme.PANEL_PADX, pady=(0, theme.SPACE["xs"]))
+        self.f048_notebook = nb
+
+        # ---- Tab 1: 板载录音 & AI 录音设置 ----
+        tab_rec = tk.Frame(nb, bg=theme.color("card"), padx=8, pady=6)
+        nb.add(tab_rec, text="板载录音 & AI设置")
+
+        rec_top = tk.Frame(tab_rec, bg=theme.color("card"))
+        rec_top.pack(fill=tk.X, pady=(0, 4))
+        self.f048_surplus_var = tk.StringVar(value="剩余空间：--")
+        tk.Label(rec_top, textvariable=self.f048_surplus_var, bg=theme.color("card"),
+                 fg=theme.color("muted"), font=(theme.FONT_UI, theme.FONT_SIZE_SMALL)).pack(side=tk.LEFT)
+        self.f048_rec_state_var = tk.StringVar(value="")
+        tk.Label(rec_top, textvariable=self.f048_rec_state_var, bg=theme.color("card"),
+                 fg=theme.color("accent"), font=(theme.FONT_UI, theme.FONT_SIZE_SMALL)).pack(side=tk.RIGHT)
+
+        row1 = tk.Frame(tab_rec, bg=theme.color("card"))
+        row1.pack(fill=tk.X, pady=(0, 4))
         ui.QuietButton(row1, "查剩余空间", self._on_f048_surplus).pack(side=tk.LEFT, padx=(0, 6))
         ui.QuietButton(row1, "刷新文件列表", self._on_f048_list_files).pack(side=tk.LEFT, padx=(0, 6))
-        ui.QuietButton(row1, "开始内录", self._on_f048_start_record).pack(side=tk.LEFT, padx=(0, 6))
-        ui.QuietButton(row1, "停止内录", self._on_f048_stop_record).pack(side=tk.LEFT)
+        ui.QuietButton(row1, "开始实时录音", self._on_f048_start_record).pack(side=tk.LEFT, padx=(0, 6))
+        ui.QuietButton(row1, "停止并保存", self._on_f048_stop_record).pack(side=tk.LEFT)
 
         self._f048_files_data: list[Any] = []
+        self._f048_last_saved_path: str = ""
         self.f048_listbox = tk.Listbox(
-            parent, height=4, bg=theme.color("surface"), fg=theme.color("text"),
+            tab_rec, height=3, bg=theme.color("surface"), fg=theme.color("text"),
             selectbackground=theme.color("accent"), selectforeground="#FFFFFF",
             relief=tk.FLAT, highlightthickness=1, highlightbackground=theme.color("border"),
             font=(theme.FONT_MONO, theme.FONT_SIZE_SMALL),
         )
-        self.f048_listbox.pack(fill=tk.X, padx=theme.PANEL_PADX, pady=(0, theme.SPACE["xs"]))
+        self.f048_listbox.pack(fill=tk.X, pady=(0, 4))
 
-        row2 = tk.Frame(parent, bg=theme.color("card"))
-        row2.pack(fill=tk.X, padx=theme.PANEL_PADX, pady=(0, theme.SPACE["xs"]))
+        row2 = tk.Frame(tab_rec, bg=theme.color("card"))
+        row2.pack(fill=tk.X, pady=(0, 4))
         ui.QuietButton(row2, "下载选中为 WAV", self._on_f048_download).pack(side=tk.LEFT, padx=(0, 6))
+        ui.QuietButton(row2, "播放最新录音", self._on_f048_play_latest).pack(side=tk.LEFT, padx=(0, 6))
         ui.QuietButton(row2, "打开录音目录", self._on_f048_open_dir).pack(side=tk.LEFT, padx=(0, 6))
         ui.QuietButton(row2, "清空耳机录音", self._on_f048_delete_all).pack(side=tk.RIGHT)
 
-        self.f048_status_var = tk.StringVar(value="就绪（连接 F048 BLE 地址后点击刷新文件列表）")
-        tk.Label(parent, textvariable=self.f048_status_var, bg=theme.color("card"),
+        rec_dir_str = str(_app_dir() / "out" / "recordings")
+        self.f048_status_var = tk.StringVar(value=f"本地保存目录：{rec_dir_str}")
+        tk.Label(tab_rec, textvariable=self.f048_status_var, bg=theme.color("card"),
                  fg=theme.color("faint"), font=(theme.FONT_UI, theme.FONT_SIZE_SMALL),
-                 anchor=tk.W).pack(fill=tk.X, padx=theme.PANEL_PADX, pady=(0, theme.SPACE["xs"]))
+                 anchor=tk.W).pack(fill=tk.X, pady=(0, 4))
+
+        tk.Frame(tab_rec, bg=theme.color("border_soft"), height=1).pack(fill=tk.X, pady=4)
+
+        # AI 录音设置（存储模式 / 录音指示灯 / 通话自动录音）
+        srow = tk.Frame(tab_rec, bg=theme.color("card"))
+        srow.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(srow, text="存储模式", bg=theme.color("card"), fg=theme.color("muted"),
+                 font=(theme.FONT_UI, theme.FONT_SIZE_SMALL)).pack(side=tk.LEFT, padx=(0, 8))
+        self.f048_storage_seg = ui.Segmented(
+            srow, ((0, "自动选择"), (1, "耳机存储")), command=self._on_f048_set_storage_mode)
+        self.f048_storage_seg.pack(side=tk.LEFT)
+        self.f048_storage_var = tk.StringVar(value="--")
+        self._readback(srow, self.f048_storage_var, side=tk.RIGHT)
+
+        swrow = tk.Frame(tab_rec, bg=theme.color("card"))
+        swrow.pack(fill=tk.X)
+        self.f048_pilot_on = tk.BooleanVar(value=False)
+        self.f048_pilot_state = tk.StringVar(value="--")
+        self.f048_pilot_toggle = ui.Toggle(
+            swrow, "录音指示灯", command=self._on_f048_toggle_pilot_lamp, label_width=76)
+        self.f048_pilot_toggle.pack(side=tk.LEFT)
+        self.f048_pilot_on.trace_add(
+            "write", lambda *_: self.f048_pilot_toggle.set(bool(self.f048_pilot_on.get())))
+        self._readback(swrow, self.f048_pilot_state, padx=(6, 16))
+
+        self.f048_call_rec_on = tk.BooleanVar(value=False)
+        self.f048_call_rec_state = tk.StringVar(value="--")
+        self.f048_call_rec_toggle = ui.Toggle(
+            swrow, "通话自动录音", command=self._on_f048_toggle_call_auto_rec, label_width=86)
+        self.f048_call_rec_toggle.pack(side=tk.LEFT)
+        self.f048_call_rec_on.trace_add(
+            "write", lambda *_: self.f048_call_rec_toggle.set(bool(self.f048_call_rec_on.get())))
+        self._readback(swrow, self.f048_call_rec_state, padx=(6, 0))
+
+        # ---- Tab 2: EQ 音效 & 媒体控制 ----
+        tab_eq = tk.Frame(nb, bg=theme.color("card"), padx=8, pady=6)
+        nb.add(tab_eq, text="EQ 音效 & 媒体")
+
+        eq_top = tk.Frame(tab_eq, bg=theme.color("card"))
+        eq_top.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(eq_top, text="基础音效", bg=theme.color("card"), fg=theme.color("muted"),
+                 font=(theme.FONT_UI, theme.FONT_SIZE_SMALL)).pack(side=tk.LEFT, padx=(0, 8))
+        self.f048_eq_basic_seg = ui.Segmented(
+            eq_top, ((0, "原声"), (1, "低音"), (2, "高音")), command=self._on_f048_pick_eq_mode)
+        self.f048_eq_basic_seg.pack(side=tk.LEFT)
+        self.f048_eq_var = tk.StringVar(value="--")
+        self._readback(eq_top, self.f048_eq_var, side=tk.RIGHT)
+
+        preset_grid = tk.Frame(tab_eq, bg=theme.color("card"))
+        preset_grid.pack(fill=tk.X, pady=(0, 4))
+        for col in range(6):
+            preset_grid.columnconfigure(col, weight=1)
+        for idx, mode_id in enumerate(range(3, 15)):
+            label = f048rec.F048_EQ_MODES[mode_id]
+            btn = ui.QuietButton(preset_grid, label, lambda m=mode_id: self._on_f048_pick_eq_mode(m))
+            btn.grid(row=idx // 6, column=idx % 6, sticky="ew", padx=2, pady=2)
+
+        # 5 段自定义 EQ（63Hz / 250Hz / 1kHz / 4kHz / 8kHz）
+        cust_frame = tk.Frame(tab_eq, bg=theme.color("card"))
+        cust_frame.pack(fill=tk.X, pady=(2, 4))
+        self.f048_eq_band_vars: list[tk.IntVar] = []
+        for idx, band_name in enumerate(f048rec.F048_EQ_BANDS):
+            col_f = tk.Frame(cust_frame, bg=theme.color("card"))
+            col_f.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=2)
+            var = tk.IntVar(value=0)
+            self.f048_eq_band_vars.append(var)
+            tk.Label(col_f, text=band_name, bg=theme.color("card"), fg=theme.color("faint"),
+                     font=(theme.FONT_UI, theme.FONT_SIZE_SMALL)).pack()
+            ttk.Spinbox(col_f, from_=-12, to=12, width=4, textvariable=var).pack()
+
+        cust_btns = tk.Frame(cust_frame, bg=theme.color("card"))
+        cust_btns.pack(side=tk.RIGHT, padx=(6, 0))
+        ui.QuietButton(cust_btns, "保存自定义", self._on_f048_save_custom_eq).pack(side=tk.LEFT, padx=(0, 4))
+        ui.QuietButton(cust_btns, "归零", self._on_f048_zero_custom_eq).pack(side=tk.LEFT)
+
+        tk.Frame(tab_eq, bg=theme.color("border_soft"), height=1).pack(fill=tk.X, pady=4)
+        media_row = tk.Frame(tab_eq, bg=theme.color("card"))
+        media_row.pack(fill=tk.X)
+        tk.Label(media_row, text="媒体控制", bg=theme.color("card"), fg=theme.color("muted"),
+                 font=(theme.FONT_UI, theme.FONT_SIZE_SMALL)).pack(side=tk.LEFT, padx=(0, 8))
+        for lbl, act in (("上一首", "prev"), ("播放", "play"), ("暂停", "pause"),
+                         ("下一首", "next"), ("音量-", "vol_down"), ("音量+", "vol_up")):
+            ui.QuietButton(media_row, lbl, lambda a=act: self._on_f048_media(a)).pack(
+                side=tk.LEFT, padx=(0, 4))
+
+        # ---- Tab 3: 触控按键自定义 & 更多 ----
+        tab_key = tk.Frame(nb, bg=theme.color("card"), padx=8, pady=6)
+        nb.add(tab_key, text="触控按键 & 更多")
+
+        key_grid = tk.Frame(tab_key, bg=theme.color("card"))
+        key_grid.pack(fill=tk.X, pady=(0, 6))
+        key_grid.columnconfigure(1, weight=1)
+        key_grid.columnconfigure(3, weight=1)
+
+        self._f048_action_labels = list(f048rec.F048_KEY_ACTIONS.values())
+        self._f048_label_to_action = {v: k for k, v in f048rec.F048_KEY_ACTIONS.items()}
+        self.f048_key_combos: dict[int, ttk.Combobox] = {}
+
+        for i, (key_idx, label, _off) in enumerate(f048rec.F048_KEY_SLOTS):
+            r = i % 3
+            c = (i // 3) * 2
+            tk.Label(key_grid, text=label, bg=theme.color("card"), fg=theme.color("muted"),
+                     font=(theme.FONT_UI, theme.FONT_SIZE_SMALL)).grid(
+                row=r, column=c, sticky="w", padx=(0 if c == 0 else 12, 6), pady=3)
+            cmb = ttk.Combobox(key_grid, values=self._f048_action_labels, state="readonly",
+                               width=12, font=(theme.FONT_UI, theme.FONT_SIZE_SMALL))
+            cmb.grid(row=r, column=c + 1, sticky="ew", pady=3)
+            cmb.bind("<<ComboboxSelected>>", lambda _e, k=key_idx, lb=label: self._on_f048_key_selected(k, lb))
+            self.f048_key_combos[key_idx] = cmb
+
+        more_row = tk.Frame(tab_key, bg=theme.color("card"))
+        more_row.pack(fill=tk.X, pady=(4, 0))
+        ui.QuietButton(more_row, "刷新按键配置",
+                       lambda: self._send_preset("GET_KEY", "request_key_config")).pack(side=tk.LEFT, padx=(0, 8))
+        self.f048_key_status_var = tk.StringVar(value="选择手势动作后立即写入耳机")
+        tk.Label(more_row, textvariable=self.f048_key_status_var, bg=theme.color("card"),
+                 fg=theme.color("faint"), font=(theme.FONT_UI, theme.FONT_SIZE_SMALL)).pack(side=tk.LEFT)
+        ui.QuietButton(more_row, "恢复出厂设置", self._on_f048_reset).pack(side=tk.RIGHT)
+
+    def _on_f048_query_all(self) -> None:
+        if not self.connected:
+            messagebox.showwarning("未连接", "请先连接耳机。")
+            return
+        self.worker.submit(Command("f048_query_all"))
+        self.status.set("已请求 F048 全部官方扩展状态…")
 
     def _on_f048_surplus(self) -> None:
         self.worker.submit(Command("f048_surplus"))
@@ -613,10 +762,117 @@ class App:
         except Exception as exc:  # noqa: BLE001
             self.f048_status_var.set(f"打开目录失败：{exc}")
 
+    def _on_f048_play_latest(self) -> None:
+        target = Path(self._f048_last_saved_path) if self._f048_last_saved_path else None
+        if target is None or not target.exists():
+            rec_dir = _app_dir() / "out" / "recordings"
+            candidates = sorted(
+                list(rec_dir.glob("*.wav")) + list(rec_dir.glob("*.ogg")),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            ) if rec_dir.exists() else []
+            target = candidates[0] if candidates else None
+        if target is None:
+            self.f048_status_var.set("本地录音目录暂无可播放的 WAV/OGG 文件")
+            return
+        try:
+            os.startfile(str(target))  # type: ignore[attr-defined]
+            self.f048_status_var.set(f"正在播放：{target.name}")
+        except Exception as exc:  # noqa: BLE001
+            self.f048_status_var.set(f"播放失败：{exc}")
+
     def _on_f048_delete_all(self) -> None:
         if messagebox.askyesno("清空耳机录音", "确认清空耳机板载存储中的全部录音文件吗？此操作不可撤销。"):
             self.worker.submit(Command("f048_delete_all"))
             self.f048_status_var.set("已发送清空耳机录音指令")
+
+    def _on_f048_set_storage_mode(self, mode: Any) -> None:
+        if not self.connected:
+            messagebox.showwarning("未连接", "请先连接耳机。")
+            return
+        m = int(mode)
+        self.worker.submit(Command("f048_set_storage_mode", m))
+        self.status.set(f"已下发存储模式={f048rec.F048_STORAGE_MODES.get(m, m)}")
+        self.root.after(600, lambda: self.worker.submit(Command("f048_query_all")))
+
+    def _on_f048_toggle_pilot_lamp(self, on: bool) -> None:
+        if not self.connected:
+            messagebox.showwarning("未连接", "请先连接耳机。")
+            self.f048_pilot_on.set(not on)
+            return
+        self.f048_pilot_on.set(bool(on))
+        self.worker.submit(Command("f048_set_pilot_lamp", bool(on)))
+        self.status.set(f"已下发录音指示灯={'开' if on else '关'}")
+
+    def _on_f048_toggle_call_auto_rec(self, on: bool) -> None:
+        if not self.connected:
+            messagebox.showwarning("未连接", "请先连接耳机。")
+            self.f048_call_rec_on.set(not on)
+            return
+        self.f048_call_rec_on.set(bool(on))
+        self.worker.submit(Command("f048_set_call_auto_record", bool(on)))
+        self.status.set(f"已下发通话自动录音={'开' if on else '关'}")
+
+    def _on_f048_pick_eq_mode(self, mode: Any) -> None:
+        if not self.connected:
+            messagebox.showwarning("未连接", "请先连接耳机。")
+            return
+        m = int(mode)
+        bands = self._f048_eq_state.bands if self._f048_eq_state else (0, 0, 0, 0, 0)
+        bcount = self._f048_eq_state.band_count if self._f048_eq_state else 5
+        payload = f048rec.build_f048_eq_payload(m, bands, band_count=bcount)
+        label = f048rec.F048_EQ_MODES.get(m, str(m))
+        self.worker.submit(Command("f048_set_eq", (payload, f"SET_EQ({label})")))
+        self.status.set(f"已下发 EQ={label}，等待读回校验…")
+        self.root.after(600, lambda: self._send_preset("GET_EQ(校验)", "request_eq"))
+
+    def _on_f048_save_custom_eq(self) -> None:
+        if not self.connected:
+            messagebox.showwarning("未连接", "请先连接耳机。")
+            return
+        bands = tuple(int(v.get()) for v in self.f048_eq_band_vars)
+        bcount = self._f048_eq_state.band_count if self._f048_eq_state else 5
+        payload = f048rec.build_f048_eq_payload(15, bands, band_count=bcount)  # type: ignore[arg-type]
+        self.worker.submit(Command("f048_set_eq", (payload, "SET_EQ(自定义)")))
+        self.status.set(f"已下发自定义 EQ {bands}，等待读回校验…")
+        self.root.after(600, lambda: self._send_preset("GET_EQ(校验)", "request_eq"))
+
+    def _on_f048_zero_custom_eq(self) -> None:
+        for v in self.f048_eq_band_vars:
+            v.set(0)
+        if self.connected:
+            self._on_f048_save_custom_eq()
+
+    def _on_f048_media(self, action: str) -> None:
+        if not self.connected:
+            messagebox.showwarning("未连接", "请先连接耳机。")
+            return
+        self.worker.submit(Command("f048_media", action))
+
+    def _on_f048_key_selected(self, key_idx: int, slot_label: str) -> None:
+        if self._f048_syncing_ui:
+            return
+        if not self.connected:
+            messagebox.showwarning("未连接", "请先连接耳机。")
+            return
+        cmb = self.f048_key_combos.get(key_idx)
+        if cmb is None:
+            return
+        act_label = cmb.get()
+        act_id = self._f048_label_to_action.get(act_label)
+        if act_id is None:
+            return
+        self.worker.submit(Command("f048_set_key", (key_idx, act_id, f"SET_KEY({slot_label}={act_label})")))
+        self.f048_key_status_var.set(f"已下发 {slot_label} → {act_label}，校验中…")
+        self.root.after(600, lambda: self._send_preset("GET_KEY(校验)", "request_key_config"))
+
+    def _on_f048_reset(self) -> None:
+        if not self.connected:
+            messagebox.showwarning("未连接", "请先连接耳机。")
+            return
+        if messagebox.askyesno("恢复出厂设置", "确认将耳机恢复出厂设置吗？此操作将重置耳机配对与个性化设置。"):
+            self.worker.submit(Command("f048_reset"))
+            self.status.set("已发送恢复出厂设置指令")
 
     def _build_hex_panel(self, parent: Any) -> None:
         """右栏「高级工具」：默认折叠，点标题展开手写字节与静默监听。
@@ -1209,8 +1465,62 @@ class App:
         elif e.kind == "f048_progress":
             self.f048_status_var.set(e.text)
         elif e.kind == "f048_saved":
-            self.f048_status_var.set(e.text)
+            payload = e.payload or {}
+            saved_path = payload.get("wav") or payload.get("ogg") or ""
+            if saved_path:
+                self._f048_last_saved_path = saved_path
+                self.f048_status_var.set(f"{e.text} | {saved_path}")
+            else:
+                self.f048_status_var.set(e.text)
             self._parse_line(e.text)
+        elif e.kind == "f048_detected":
+            self._is_f048 = True
+            self.f048_status_var.set("已识别 FIIL GS Links (F048)，正在同步官方扩展状态…")
+        elif e.kind == "f048_audio_state":
+            self.f048_rec_state_var.set(f"录音状态：{e.text}")
+        elif e.kind == "f048_storage_mode":
+            payload = e.payload or {}
+            mode = payload.get("mode")
+            label = payload.get("label", e.text)
+            self.f048_storage_var.set(label)
+            if mode in (0, 1):
+                self.f048_storage_seg.set(int(mode))
+            self._parse_line(f"F048 存储模式：{label}")
+        elif e.kind == "f048_pilot_lamp":
+            on = bool((e.payload or {}).get("on"))
+            self.f048_pilot_on.set(on)
+            self.f048_pilot_state.set("开" if on else "关")
+            self._parse_line(f"F048 录音指示灯：{'开' if on else '关'}")
+        elif e.kind == "f048_call_auto_record":
+            on = bool((e.payload or {}).get("on"))
+            self.f048_call_rec_on.set(on)
+            self.f048_call_rec_state.set("开" if on else "关")
+            self._parse_line(f"F048 通话自动录音：{'开' if on else '关'}")
+        elif e.kind == "f048_eq":
+            eq = e.payload
+            if isinstance(eq, f048rec.F048EqState):
+                self._f048_eq_state = eq
+                self.f048_eq_var.set(f"当前：{eq.mode_label} ({eq.mode})")
+                if eq.mode in (0, 1, 2):
+                    self.f048_eq_basic_seg.set(eq.mode)
+                else:
+                    self.f048_eq_basic_seg.clear()
+                for var, val in zip(self.f048_eq_band_vars, eq.bands):
+                    var.set(int(val))
+                self._parse_line(f"F048 EQ：{eq.mode_label} {list(eq.bands)}")
+        elif e.kind == "f048_keys":
+            keys = dict(e.payload or {})
+            self._f048_keys_state = keys
+            self._f048_syncing_ui = True
+            try:
+                for key_idx, cmb in self.f048_key_combos.items():
+                    act_id = keys.get(key_idx)
+                    if act_id is not None:
+                        cmb.set(f048rec.F048_KEY_ACTIONS.get(act_id, f"未知({act_id})"))
+            finally:
+                self._f048_syncing_ui = False
+            self.f048_key_status_var.set("已同步耳机触控按键配置")
+            self._parse_line("F048 触控按键配置已同步")
 
     def _append(self, tag: str, clock: str, text: str) -> None:
         """写一条日志：先进缓冲（窗口关着也不丢），再同步给设置窗口的日志页。"""
@@ -1298,6 +1608,8 @@ class App:
         self.root.after(840, lambda: self.worker.submit(Command("call", ("request_tone_volume", "GET_TONE"))))
         self.root.after(960, lambda: self.worker.submit(Command("call", ("request_ldac_unlock", "GET_LDAC_UNLOCK"))))
         self.root.after(1080, lambda: self.worker.submit(Command("call", ("request_ldac_switch", "GET_LDAC_SWITCH"))))
+        if self._is_f048:
+            self.root.after(1250, lambda: self.worker.submit(Command("f048_query_all")))
         self.status.set("已请求全部状态（依次读取）")
 
     def _send_preset(self, name: str, builder: str) -> None:
